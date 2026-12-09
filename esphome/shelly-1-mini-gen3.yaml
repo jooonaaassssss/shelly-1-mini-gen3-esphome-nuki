@@ -1,0 +1,177 @@
+# Shelly 1 Mini Gen3 (S3SW-001X8EU) - ESPHome, stage 1
+#
+# Light relay, wall switch input (short press toggles locally, long press is an
+# event for Home Assistant), status LED, Wi-Fi with fallback access point,
+# encrypted API, OTA. No Bluetooth: add it with shelly-1-mini-gen3-nuki.yaml
+# over a normal ESPHome OTA once this stage runs.
+#
+# Built for the Shelly 2.2.0 flash layout and flashed over the network with
+# free-shelly-ota (see docs/flashing.md). The esp32: block and the ota: options
+# below are what free-shelly-ota requires for this device; do not change them
+# before the first flash.
+#
+# Pins (free-shelly-ota docs/devices/Mini1G3.md and devices.esphome.io):
+#   GPIO7 relay, GPIO10 switch input (SW), GPIO0 status LED (inverted),
+#   GPIO3 NTC, GPIO1 button on the PCB (not used: not reachable in a wall box).
+
+substitutions:
+  name: shelly-1-mini-gen3
+  friendly_name: Shelly 1 Mini Gen3
+  # Holding the switch at least this long sends long_push and does not toggle
+  # the light. Shelly's own firmware has no setting for it; 1 s matched it in use.
+  long_press: 1s
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+  min_version: 2026.11.0
+
+esp32:
+  variant: ESP32C3
+  board: esp32-c3-devkitm-1
+  flash_size: 8MB
+  # Copied from free-shelly-ota (Apache-2.0), see THIRD_PARTY_NOTICES.md.
+  # Shelly firmware before 2.2.0 has another layout: use Mini1G3-stock.csv
+  # from free-shelly-ota instead.
+  partitions: partitions/Mini1G3-stock-2.2.0.csv
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_PARTITION_TABLE_OFFSET: "0xf000"
+    advanced:
+      enable_ota_rollback: false
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # Do not reboot when Home Assistant is unreachable: the light and the switch
+  # keep working locally, and a reboot would turn a light that is on off.
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    # Encrypted with the API key; no separate OTA password.
+    encryption: {}
+    allow_partition_access: true
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: light
+  ap:
+    ssid: ${friendly_name} Fallback
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+debug:
+  update_interval: 60s
+
+status_led:
+  pin:
+    number: GPIO0
+    inverted: true
+
+output:
+  - platform: gpio
+    id: relay_output
+    pin: GPIO7
+
+light:
+  - platform: binary
+    id: relay_light
+    name: None   # the light takes the device name
+    icon: mdi:lightbulb
+    output: relay_output
+    # Always off after a power cut or reboot (Shelly's default was restore_last).
+    restore_mode: ALWAYS_OFF
+
+event:
+  - platform: template
+    id: input_event
+    name: Input
+    device_class: button
+    # Same names as the Shelly integration's event entity, so automations that
+    # filter on long_push keep working after the switch to ESPHome.
+    event_types:
+      - single_push
+      - long_push
+
+binary_sensor:
+  - platform: gpio
+    id: wall_switch
+    name: Wall switch
+    internal: true
+    pin: GPIO10
+    filters:
+      - delayed_on_off: 50ms
+    # Short press: toggle the light locally on release, also without Home
+    # Assistant and without Wi-Fi.
+    on_click:
+      - min_length: 50ms
+        max_length: 999ms
+        then:
+          - light.toggle: relay_light
+          - event.trigger:
+              id: input_event
+              event_type: single_push
+    # Long press: only an event for Home Assistant, sent while still held.
+    on_multi_click:
+      - timing:
+          - ON for at least ${long_press}
+        then:
+          - event.trigger:
+              id: input_event
+              event_type: long_push
+
+button:
+  - platform: restart
+    name: Restart
+    entity_category: config
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: Uptime
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: debug
+    free:
+      name: Free heap
+      entity_category: diagnostic
+    block:
+      name: Largest free heap block
+      entity_category: diagnostic
+  # Device temperature (NTC). B 3950 is the value of Shelly's own firmware
+  # (free-shelly-ota Mini1G3.md); the reading is not calibrated.
+  - platform: adc
+    id: ntc_voltage
+    pin: GPIO3
+    attenuation: 12db
+    update_interval: 60s
+    internal: true
+  - platform: resistance
+    id: ntc_resistance
+    sensor: ntc_voltage
+    configuration: DOWNSTREAM
+    resistor: 10kOhm
+    internal: true
+  - platform: ntc
+    sensor: ntc_resistance
+    name: Device temperature
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 10kOhm
