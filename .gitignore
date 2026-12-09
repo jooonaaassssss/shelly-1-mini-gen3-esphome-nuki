@@ -1,0 +1,22 @@
+# ESPHome build output
+.esphome/
+
+# Credentials; the template is esphome/secrets.yaml.example
+secrets.yaml
+
+# free-shelly-ota output: packages and logs contain Wi-Fi credentials
+*.zip
+*.bin
+logs/
+out/
+
+# Shelly backups contain network details
+backup/
+
+# Python
+.venv/
+__pycache__/
+
+# OS
+.DS_Store
+Thumbs.db
