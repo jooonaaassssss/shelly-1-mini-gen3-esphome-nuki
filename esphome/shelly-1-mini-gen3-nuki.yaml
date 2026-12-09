@@ -1,0 +1,91 @@
+# Shelly 1 Mini Gen3 (S3SW-001X8EU) - ESPHome, stage 2: Nuki Smart Lock bridge
+#
+# Everything of stage 1 (shelly-1-mini-gen3.yaml) plus a Bluetooth bridge for a
+# Nuki Smart Lock (1st-4th generation, paired as bridge). Flash stage 1 first
+# and put this on with a normal ESPHome OTA.
+#
+# Lock and unlock only. Home Assistant gets a template lock without an
+# open_action, so it never offers "open" (pull the latch). Unlock is a plain
+# unlock (LockAction::Unlock in nuki_lock); only lock.open would unlatch.
+# Also check that "Auto Unlatch" is off in the Nuki app.
+#
+# Pairing: see docs/nuki.md. Choose nuki_id before pairing; the Nuki app shows
+# the bridge under it.
+
+packages:
+  stage1: !include shelly-1-mini-gen3.yaml
+
+substitutions:
+  name: shelly-1-mini-gen3
+  friendly_name: Shelly 1 Mini Gen3
+  nuki_id: esphome_bridge   # at most 32 characters, shown in the Nuki app
+  lock_name: Lock
+
+external_components:
+  # Pinned: v0.0.7 plus only the fix of PR #121 (merge commit 632f536).
+  # v0.0.7 alone re-requests the authorization list every few seconds after a
+  # failed read (issue #120), which keeps a Bluetooth connection to the lock
+  # open almost all the time and blocks the battery report.
+  - source:
+      type: git
+      url: https://github.com/uriyacovy/ESPHome_nuki_lock
+      ref: 632f536d8c1b082e164a30548e2e42a4f364b440
+    components: [nuki_lock]
+
+# One Bluetooth connection is enough for one lock and saves RAM (the ESP32-C3
+# has no PSRAM).
+esp32_ble:
+  max_connections: 1
+
+lock:
+  # The actual bridge. Internal: Home Assistant does not see it, so it cannot
+  # call lock.open on it.
+  - platform: nuki_lock
+    id: ${nuki_id}
+    name: Nuki lock (internal)
+    internal: true
+    pairing_as_app: false
+    security_pin: !secret nuki_pin
+    event: "none"
+    # As a bridge the lock announces every state change over Bluetooth at once;
+    # these reads are not needed often.
+    query_interval_auth_data: 604800s
+    query_interval_config: 86400s
+    query_interval_battery_report: 86400s
+    pairing_mode:
+      name: Nuki pairing mode
+      entity_category: config
+    paired:
+      name: Nuki paired
+      entity_category: diagnostic
+    connected:
+      name: Nuki connected
+      entity_category: diagnostic
+    battery_critical:
+      name: Nuki battery critical
+    battery_level:
+      name: Nuki battery level
+    bt_signal_strength:
+      name: Nuki Bluetooth signal
+      entity_category: diagnostic
+      filters:
+        - filter_out: 0   # placeholder value before the first reading
+        - throttle: 10min
+    # Uncomment if a Nuki door sensor is fitted:
+    # door_sensor:
+    #   name: Nuki door sensor
+    # door_sensor_state:
+    #   name: Nuki door sensor state
+    #   entity_category: diagnostic
+
+  # The lock Home Assistant gets: lock and unlock only, deliberately no
+  # open_action.
+  - platform: template
+    id: ha_lock
+    name: ${lock_name}
+    icon: mdi:lock
+    lambda: return id(${nuki_id}).state;
+    lock_action:
+      - lock.lock: ${nuki_id}
+    unlock_action:
+      - lock.unlock: ${nuki_id}
