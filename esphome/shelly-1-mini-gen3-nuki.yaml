@@ -22,15 +22,72 @@ substitutions:
   lock_name: Lock
 
 external_components:
-  # Pinned: v0.0.7 plus only the fix of PR #121 (merge commit 632f536).
-  # v0.0.7 alone re-requests the authorization list every few seconds after a
-  # failed read (issue #120), which keeps a Bluetooth connection to the lock
-  # open almost all the time and blocks the battery report.
+  # Fork of uriyacovy/ESPHome_nuki_lock with five small changes that keep
+  # Bluetooth from starving Wi-Fi, see docs/nuki.md.
   - source:
       type: git
-      url: https://github.com/uriyacovy/ESPHome_nuki_lock
-      ref: 632f536d8c1b082e164a30548e2e42a4f364b440
+      url: https://github.com/jooonaaassssss/ESPHome_nuki_lock
+      ref: 0143e6c4c2b11638c8a4a100739b1f47fa7ed1bd
     components: [nuki_lock]
+
+esphome:
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: id(${nuki_id}).set_polling_paused(!wifi::global_wifi_component->is_connected());
+
+# The ESP32-C3 has one radio for Wi-Fi and Bluetooth. Without Wi-Fi the lock
+# cannot be used from Home Assistant anyway, so reconnecting gets the radio.
+wifi:
+  ap:
+    # Default 90 s. While the access point is up, ESPHome tries to reconnect less
+    # often and does not restart the Wi-Fi adapter.
+    ap_timeout: 5min
+  on_disconnect:
+    - lambda: id(${nuki_id}).set_polling_paused(true);
+    - esp32_ble_tracker.stop_scan:
+  on_connect:
+    - script.execute: resume_bluetooth
+
+# Only used because of override_scan_parameters: false below.
+esp32_ble_tracker:
+  id: ble_tracker
+  scan_parameters:
+    interval: 160ms
+    window: 40ms                    # 25 % of the time instead of 100 %
+    connection_scan_window: 30ms
+    # Passive is enough for a paired lock: the state change is in the
+    # advertisement itself. If a new pairing fails, try active: true.
+    active: false
+    continuous: false               # started by resume_bluetooth
+
+script:
+  - id: resume_bluetooth
+    then:
+      - lambda: |-
+          id(${nuki_id}).set_polling_paused(false);
+          id(ble_tracker).set_scan_continuous(true);
+          if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active()) {
+            return;  // still starting; the tracker then starts the scan itself
+          }
+          // Never start a scan while a connection is being set up or closed; the
+          // tracker starts it afterwards.
+          auto state = id(${nuki_id}).get_nuki_lock()->state();
+          if (state != esp32_ble_tracker::ClientState::CONNECTING &&
+              state != esp32_ble_tracker::ClientState::DISCOVERED &&
+              state != esp32_ble_tracker::ClientState::DISCONNECTING) {
+            id(ble_tracker).start_scan_if_idle();
+          }
+
+interval:
+  # Safety net: without the scan, state changes of the lock would not arrive.
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - script.execute: resume_bluetooth
 
 # One Bluetooth connection is enough for one lock and saves RAM (the ESP32-C3
 # has no PSRAM).
@@ -47,6 +104,7 @@ lock:
     pairing_as_app: false
     security_pin: !secret nuki_pin
     event: "none"
+    override_scan_parameters: false   # keep the esp32_ble_tracker values above
     # As a bridge the lock announces every state change over Bluetooth at once;
     # these reads are not needed often.
     query_interval_auth_data: 604800s
@@ -66,6 +124,7 @@ lock:
     battery_level:
       name: Nuki battery level
     bt_signal_strength:
+      id: nuki_signal
       name: Nuki Bluetooth signal
       entity_category: diagnostic
       filters:
@@ -89,3 +148,25 @@ lock:
       - lock.lock: ${nuki_id}
     unlock_action:
       - lock.unlock: ${nuki_id}
+
+sensor:
+  # Advertisements received from the lock. 0 while Wi-Fi is up means that state
+  # changes would not arrive.
+  - platform: template
+    name: Nuki beacons per minute
+    icon: mdi:bluetooth-audio
+    unit_of_measurement: "1/min"
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      static uint32_t last = 0;
+      const uint32_t now = id(${nuki_id}).get_nuki_lock()->get_received_beacon_count();
+      const float count = now - last;
+      last = now;
+      if (count > 0) {
+        // The component only publishes the signal on state changes
+        id(nuki_signal).publish_state(id(${nuki_id}).get_nuki_lock()->get_rssi());
+      }
+      return count;

@@ -25,4 +25,5 @@ no rights to use their names or marks.
 ## ESPHome_nuki_lock
 
 [ESPHome_nuki_lock](https://github.com/uriyacovy/ESPHome_nuki_lock) (MIT) is
-not included here; ESPHome downloads it at build time from the pinned commit.
+not included here; ESPHome downloads it at build time from the pinned commit of
+a [fork](https://github.com/jooonaaassssss/ESPHome_nuki_lock) with small changes.

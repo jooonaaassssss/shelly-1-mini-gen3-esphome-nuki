@@ -22,17 +22,46 @@ before.
 
 ## Version
 
-Pinned to commit `632f536` of ESPHome_nuki_lock: release **v0.0.7 plus only
-the fix of PR #121**. With v0.0.7 alone, the read of the lock's authorization
-list timed out (the lock reports more entries than it sends) and was repeated
-**every 5–6 seconds**, keeping a Bluetooth connection to the lock open almost
-all the time (lock battery) and starving the battery report (issue #120). With
-`632f536` the list was read once and the loop was gone.
+Pinned to a commit of a
+[fork](https://github.com/jooonaaassssss/ESPHome_nuki_lock) of
+ESPHome_nuki_lock: `main` at `4dc6ae9` (after v0.0.7, including the fix of
+PR #121) plus five commits:
+
+- **Fix:** after a lock action, a status request that the advertisement had
+  triggered during the action went out on the same connection and timed out
+  after 10 s. It is dropped now; the lock has already pushed its state.
+- Failing requests are repeated after 1 s, growing to 60 s, instead of every
+  second forever.
+- `override_scan_parameters: false` keeps your own scan settings.
+- `set_polling_paused()` keeps the component quiet while Wi-Fi is down.
+- A counter of received advertisements.
+
+The pairing survived the update from `632f536`.
 
 The reads the bridge does not need are rare: authorization list once a week,
 settings and battery report once a day. As a bridge the lock announces every
 state change in its Bluetooth advertisement, and the battery level comes with
 every status.
+
+## Wi-Fi and Bluetooth share one radio
+
+The component scans 100 % of the time by default, and every connection attempt
+to the lock gives Bluetooth priority. This configuration leaves Wi-Fi more room.
+It did **not** end the long Wi-Fi outages of this unit; those stopped after a
+change of the ESP-IDF version, see [wifi-outages.md](wifi-outages.md).
+
+- passive scan with a 40 ms window every 160 ms (25 %)
+- no scan and no new status or settings requests while Wi-Fi is down; lock
+  actions still run, and the state is read again afterwards
+- the fallback access point opens after 5 minutes instead of 90 seconds,
+  because ESPHome reconnects less actively while it is up
+- **Last Wi-Fi drop** shows time, reason, signal and failed attempts, also after
+  a reboot; **Reset reason** shows whether the device restarted
+- **Nuki beacons per minute** shows whether the lock is heard: 9–18 here at
+  −71 to −84 dBm. It must not stay at 0 while Wi-Fi is up.
+
+To test it, enable and press **Reconnect Wi-Fi**: the unit was back within 8
+seconds, without a reboot.
 
 ## Memory
 
@@ -66,6 +95,9 @@ README).
    works, pairing mode turns itself off and **Nuki paired** turns on. The
    pairing is stored on the ESP and survived two later OTAs here.
 6. Disable the pairing-mode entity in Home Assistant afterwards.
+
+Pairing was done here with the active scan of the first version. If it fails
+with the passive scan, set `active: true` in `esp32_ble_tracker:` for it.
 
 Then test lock and unlock while you are at the door. A Bluetooth signal of
 about −68 dBm (lock a few metres from the wall box) was plenty.

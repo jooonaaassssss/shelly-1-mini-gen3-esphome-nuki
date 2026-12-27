@@ -25,7 +25,39 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   name_add_mac_suffix: false
-  min_version: 2026.11.0
+  min_version: 2026.11.3
+  includes:
+    - <esp_wifi.h>
+    - <esp_event.h>
+  on_boot:
+    # Record why Wi-Fi drops, to show it once the device is back. The handlers run
+    # in ESP-IDF's event task, so they only do plain assignments.
+    - priority: -100
+      then:
+        - lambda: |-
+            static bool was_connected = false;
+            was_connected = wifi::global_wifi_component->is_connected();
+            esp_err_t err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                [](void *, esp_event_base_t, int32_t, void *) { was_connected = true; }, nullptr);
+            if (err == ESP_OK) {
+              err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
+                  [](void *, esp_event_base_t, int32_t, void *data) {
+                    auto *ev = static_cast<wifi_event_sta_disconnected_t *>(data);
+                    if (was_connected) {
+                      was_connected = false;
+                      id(wifi_drops) += 1;
+                      id(wifi_drop_time) = (int) ::time(nullptr);
+                      id(wifi_drop_reason) = ev->reason;
+                      id(wifi_drop_rssi) = ev->rssi;
+                      id(wifi_failed_attempts) = 0;
+                      id(wifi_failed_reason) = 0;
+                    } else if (ev->reason != WIFI_REASON_ASSOC_LEAVE) {  // = ESPHome disconnected itself
+                      id(wifi_failed_attempts) += 1;
+                      id(wifi_failed_reason) = ev->reason;
+                    }
+                  }, nullptr);
+            }
+            id(wifi_drop_log_ok) = err == ESP_OK;
 
 esp32:
   variant: ESP32C3
@@ -37,6 +69,10 @@ esp32:
   partitions: partitions/Mini1G3-stock-2.2.0.csv
   framework:
     type: esp-idf
+    # Same Wi-Fi radio library as Shelly's own firmware 2.2.2. With 5.5.6, the
+    # default of ESPHome 2026.11, this unit lost Wi-Fi for up to an hour. See
+    # docs/wifi-outages.md before you change it.
+    version: 5.5.4
     sdkconfig_options:
       CONFIG_PARTITION_TABLE_OFFSET: "0xf000"
     advanced:
@@ -73,6 +109,16 @@ time:
 
 debug:
   update_interval: 60s
+
+globals:
+  # Last Wi-Fi drop; survives a reboot. Written to flash about once a minute at most.
+  - {id: wifi_drops, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_drop_time, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_drop_reason, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_drop_rssi, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_failed_attempts, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_failed_reason, type: int, restore_value: true, initial_value: "0"}
+  - {id: wifi_drop_log_ok, type: bool, initial_value: "false"}
 
 status_led:
   pin:
@@ -135,6 +181,70 @@ button:
   - platform: restart
     name: Restart
     entity_category: config
+  # Drops Wi-Fi for a few seconds without a reboot (the light stays on), to test
+  # the reconnect and the sensor below.
+  - platform: template
+    name: Reconnect Wi-Fi
+    icon: mdi:wifi-refresh
+    entity_category: config
+    disabled_by_default: true
+    on_press:
+      - lambda: esp_wifi_disconnect();
+
+text_sensor:
+  # "Reboot request from wifi" = no Wi-Fi for 15 minutes (wifi: reboot_timeout)
+  - platform: debug
+    reset_reason:
+      name: Reset reason
+      entity_category: diagnostic
+  # Reason codes: wifi_err_reason_t in ESP-IDF
+  - platform: template
+    name: Last Wi-Fi drop
+    icon: mdi:wifi-alert
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      auto reason = [](int code) -> const char * {
+        switch (code) {
+          case 1: return "UNSPECIFIED";
+          case 2: return "AUTH_EXPIRE";
+          case 3: return "AUTH_LEAVE";
+          case 4: return "ASSOC_EXPIRE";
+          case 5: return "ASSOC_TOOMANY";
+          case 6: return "NOT_AUTHED";
+          case 7: return "NOT_ASSOCED";
+          case 8: return "ASSOC_LEAVE";
+          case 15: return "4WAY_HANDSHAKE_TIMEOUT";
+          case 200: return "BEACON_TIMEOUT";
+          case 201: return "NO_AP_FOUND";
+          case 202: return "AUTH_FAIL";
+          case 203: return "ASSOC_FAIL";
+          case 204: return "HANDSHAKE_TIMEOUT";
+          case 205: return "CONNECTION_FAIL";
+          case 206: return "AP_TSF_RESET";
+          case 207: return "ROAMING";
+          default: return "?";
+        }
+      };
+      if (!id(wifi_drop_log_ok)) {
+        return {"not recording"};
+      }
+      if (id(wifi_drops) == 0) {
+        return {"none"};
+      }
+      std::string when = "time unknown";
+      if (id(wifi_drop_time) > 1700000000) {
+        when = ESPTime::from_epoch_local(id(wifi_drop_time)).strftime("%Y-%m-%d %H:%M:%S");
+      }
+      char attempts[80] = "reconnected at once";
+      if (id(wifi_failed_attempts) > 0) {
+        snprintf(attempts, sizeof(attempts), "then %d failed attempts, last %s (%d)", id(wifi_failed_attempts),
+                 reason(id(wifi_failed_reason)), id(wifi_failed_reason));
+      }
+      char text[200];
+      snprintf(text, sizeof(text), "%s: %s (%d), %d dBm; %s; %d in total", when.c_str(), reason(id(wifi_drop_reason)),
+               id(wifi_drop_reason), id(wifi_drop_rssi), attempts, id(wifi_drops));
+      return {text};
 
 sensor:
   - platform: wifi_signal
